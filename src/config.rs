@@ -66,12 +66,9 @@ lazy_static::lazy_static! {
     static ref LOCAL_CONFIG: RwLock<LocalConfig> = RwLock::new(LocalConfig::load());
     static ref STATUS: RwLock<Status> = RwLock::new(Status::load());
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
-    pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new(match option_env!("RENDEZVOUS_SERVER") {
-        Some(key) if !key.is_empty() => key,
-        _ => "",
-    }.to_owned());
+    pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("IPMRmt".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -117,12 +114,7 @@ const CHARS: &[char] = &[
 ];
 
 pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
-pub const PUBLIC_RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
-
-pub const RS_PUB_KEY: &str = match option_env!("RS_PUB_KEY") {
-    Some(key) if !key.is_empty() => key,
-    _ => PUBLIC_RS_PUB_KEY,
-};
+pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
 pub const RELAY_PORT: i32 = 21117;
@@ -224,12 +216,6 @@ pub struct Config {
     password: String,
     #[serde(default, deserialize_with = "deserialize_string")]
     salt: String,
-    #[serde(default, deserialize_with = "deserialize_string")]	
-    inf_p1: String, // decrypted id (JEM)
-    #[serde(default, deserialize_with = "deserialize_string")]			
-    inf_p2: String, // decrypted pwd (JEM)	
-    #[serde(default, deserialize_with = "deserialize_string")]
-    inf_p3: String, // decrypted pww (JEM)
     #[serde(default, deserialize_with = "deserialize_keypair")]
     key_pair: KeyPair, // sk, pk
     #[serde(default, deserialize_with = "deserialize_bool")]
@@ -352,8 +338,8 @@ pub struct PeerConfig {
     #[serde(flatten)]
     pub follow_remote_window: FollowRemoteWindow,
     #[serde(
-        default,
-        deserialize_with = "deserialize_string",
+        default = "PeerConfig::default_keyboard_mode",
+        deserialize_with = "PeerConfig::deserialize_keyboard_mode",
         skip_serializing_if = "String::is_empty"
     )]
     pub keyboard_mode: String,
@@ -438,7 +424,7 @@ impl Default for PeerConfig {
             show_quality_monitor: Default::default(),
             follow_remote_cursor: Default::default(),
             follow_remote_window: Default::default(),
-            keyboard_mode: Default::default(),
+            keyboard_mode: Self::default_keyboard_mode(),
             view_only: Default::default(),
             show_my_cursor: Default::default(),
             reverse_mouse_wheel: Self::default_reverse_mouse_wheel(),
@@ -653,6 +639,28 @@ impl Config2 {
         *lock = cfg;
         lock.store();
         true
+    }
+
+    /// Replaces the configuration while keeping each preserved key's stored value or absence.
+    pub fn set_preserving_keys(mut incoming: Self, preserved_keys: &[&str]) -> bool {
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut incoming.options, preserved_keys);
+        if *current == incoming {
+            return false;
+        }
+        *current = incoming;
+        current.store();
+        true
+    }
+
+    fn preserve_keys(&self, options: &mut HashMap<String, String>, preserved_keys: &[&str]) {
+        for &key in preserved_keys {
+            if let Some(value) = self.options.get(key) {
+                options.insert(key.to_owned(), value.clone());
+            } else {
+                options.remove(key);
+            }
+        }
     }
 }
 
@@ -875,13 +883,6 @@ impl Config {
             config.password =
                 keep_encrypted_storage_if_plaintext_unchanged(&config.password, &stored.password);
         }
-
-        let mut rng1 = rand::thread_rng();
-        let a_msk1: String = (0..6)               // To Mask only (JEM)
-            .map(|_| CHARS[rng1.gen::<usize>() % CHARS.len()])
-            .collect();
-        config.inf_p1 = base64::encode(a_msk1+&config.id, base64::Variant::Original);          // clear id (JEM)
-
         let (stored_id, encrypted, _) =
             decrypt_str_or_original(&config.enc_id, PASSWORD_ENC_VERSION);
         if !encrypted || stored_id != config.id {
@@ -1239,19 +1240,9 @@ impl Config {
 
     fn get_auto_password_with_chars(length: usize, chars: &[char]) -> String {
         let mut rng = rand::thread_rng();
-        let a_pw: String = (0..length)
+        (0..length)
             .map(|_| chars[rng.gen::<usize>() % chars.len()])
-            .collect();
-        if length > 6 {
-           let mut config = CONFIG.write().unwrap();  // Save pwd (JEM)			
-           let mut rng2 = rand::thread_rng();
-           let a_msk1: String = (0..6)                // To Mask only (JEM)
-            .map(|_| chars[rng2.gen::<usize>() % chars.len()])
-            .collect();			
-		   config.inf_p3 = a_msk1+&base64::encode(&a_pw, base64::Variant::Original);   // clear pw (JEM)
-           config.store();	                          // (JEM)
-        }
-        a_pw                                          // (JEM)
+            .collect()
     }
 
     pub fn get_key_confirmed() -> bool {
@@ -1407,6 +1398,20 @@ impl Config {
         }
         config.options = v;
         config.store();
+    }
+
+    /// Replaces the options while keeping each preserved key's stored value or absence.
+    pub fn set_options_preserving_keys(
+        mut options: HashMap<String, String>,
+        preserved_keys: &[&str],
+    ) {
+        Self::purify_options(&mut options);
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut options, preserved_keys);
+        if current.options != options {
+            current.options = options;
+            current.store();
+        }
     }
 
     pub fn get_option(k: &str) -> String {
@@ -2079,6 +2084,17 @@ impl PeerConfig {
         UserDefaultConfig::read(keys::OPTION_VIEW_STYLE)
     );
     serde_field_string!(
+        default_keyboard_mode,
+        deserialize_keyboard_mode,
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            // Mobile clients cannot encode physical keyboard events in Legacy mode.
+            // The `keyboard-mode` display setting is unsupported on mobile controllers.
+            String::new()
+        } else {
+            UserDefaultConfig::read(keys::OPTION_KEYBOARD_MODE)
+        }
+    );
+    serde_field_string!(
         default_scroll_style,
         deserialize_scroll_style,
         UserDefaultConfig::read(keys::OPTION_SCROLL_STYLE)
@@ -2507,7 +2523,10 @@ impl UserDefaultConfig {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["original"]),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["adaptive"]),
+            keys::OPTION_VIEW_STYLE => self.get_string(key, "original", vec!["adaptive"]),
+            keys::OPTION_KEYBOARD_MODE => {
+                self.get_string(key, "map", vec!["legacy", "translate"])
+            }
             keys::OPTION_SCROLL_STYLE => {
                 self.get_string(key, "scrollauto", vec!["scrolledge", "scrollbar"])
             }
@@ -2515,7 +2534,7 @@ impl UserDefaultConfig {
                 self.get_string(key, "balanced", vec!["best", "low", "custom"])
             }
             keys::OPTION_CODEC_PREFERENCE => {
-                self.get_string(key, "h264", vec!["vp8", "vp9", "av1", "h264", "h265"])
+                self.get_string(key, "auto", vec!["vp8", "vp9", "av1", "h264", "h265"])
             }
             keys::OPTION_CUSTOM_IMAGE_QUALITY => self.get_num_string(key, 50.0, 10.0, 0xFFF as f64),
             keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 30.0, 5.0, 120.0),
@@ -2903,7 +2922,7 @@ pub fn is_incoming_only() -> bool {
         .read()
         .unwrap()
         .get("conn-type")
-        .map_or(false, |x| x == ("incoming"))   // true -- Disabled/true on Remote (JEM)
+        .map_or(false, |x| x == ("incoming"))
 }
 
 #[inline]
@@ -2931,7 +2950,7 @@ pub fn is_disable_tcp_listen() -> bool {
 
 #[inline]
 pub fn is_disable_settings() -> bool {
-    is_some_hard_opton("disable-settings")   // true -- Disabled on Remote (JEM) 
+    is_some_hard_opton("disable-settings")
 }
 
 #[inline]
@@ -2941,8 +2960,7 @@ pub fn is_disable_ab() -> bool {
 
 #[inline]
 pub fn is_disable_account() -> bool {
-    //is_some_hard_opton("disable-account") // true -- Disabled (JEM)
-	true
+    is_some_hard_opton("disable-account")
 }
 
 #[inline]
@@ -2989,6 +3007,7 @@ pub mod keys {
     pub const OPTION_USE_ALL_MY_DISPLAYS_FOR_THE_REMOTE_SESSION: &str =
         "use_all_my_displays_for_the_remote_session";
     pub const OPTION_VIEW_STYLE: &str = "view_style";
+    pub const OPTION_KEYBOARD_MODE: &str = "keyboard_mode";
     pub const OPTION_SCROLL_STYLE: &str = "scroll_style";
     pub const OPTION_EDGE_SCROLL_EDGE_THICKNESS: &str = "edge-scroll-edge-thickness";
     pub const OPTION_IMAGE_QUALITY: &str = "image_quality";
@@ -3534,7 +3553,23 @@ mod tests {
     }
 
     #[test]
+    fn preserves_multiple_option_keys() {
+        let mut stored = Config2::default();
+        stored.options.insert("present".into(), "local".into());
+        let mut incoming = HashMap::from([
+            ("present".into(), "replacement".into()),
+            ("absent".into(), "new".into()),
+            ("editable".into(), "changed".into()),
+        ]);
+        stored.preserve_keys(&mut incoming, &["present", "absent"]);
+        assert_eq!(incoming["present"], "local");
+        assert!(!incoming.contains_key("absent"));
+        assert_eq!(incoming["editable"], "changed");
+    }
+
+    #[test]
     fn test_overwrite_settings() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         DEFAULT_SETTINGS
             .write()
             .unwrap()
@@ -3694,9 +3729,6 @@ mod tests {
         enc_id = []
         password = 1
         salt = "123456"
-        inf_p1 = []
-        inf_p2 = []
-        inf_p3 = []
         key_pair = {}
         key_confirmed = "1"
         keys_confirmed = 1
@@ -3726,6 +3758,7 @@ mod tests {
 
     #[test]
     fn test_peer_config_deserialize() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let default_peer_config = toml::from_str::<PeerConfig>("").unwrap();
         // test custom_resolution
         {
@@ -3770,6 +3803,7 @@ mod tests {
 
     #[test]
     fn test_store_load() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let peerconfig_id = "123456789";
         let cfg: PeerConfig = Default::default();
         cfg.store(&peerconfig_id);
@@ -3810,5 +3844,41 @@ mod tests {
         let non_service_root = Config::ipc_path_for_uid(ROOT_UID, "");
         let non_service_user = Config::ipc_path_for_uid(USER_UID, "");
         assert_ne!(non_service_root, non_service_user);
+    }
+
+    #[test]
+    fn peer_keyboard_mode_with_display_override() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let key = keys::OPTION_KEYBOARD_MODE;
+        OVERWRITE_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(key.into(), "legacy".into());
+        let expected_default = if cfg!(any(target_os = "android", target_os = "ios")) {
+            ""
+        } else {
+            "legacy"
+        };
+        assert_eq!(PeerConfig::default().keyboard_mode, expected_default);
+        for (toml, expected) in [
+            ("", expected_default),
+            (r#"keyboard_mode = """#, expected_default),
+            (r#"keyboard_mode = "map""#, "map"),
+        ] {
+            assert_eq!(
+                toml::from_str::<PeerConfig>(toml).unwrap().keyboard_mode,
+                expected
+            );
+        }
+        OVERWRITE_DISPLAY_SETTINGS.write().unwrap().remove(key);
+    }
+
+    #[test]
+    fn keyboard_mode_defaults_to_map() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        assert_eq!(
+            UserDefaultConfig::default().get(keys::OPTION_KEYBOARD_MODE),
+            "map"
+        );
     }
 }
